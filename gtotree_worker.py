@@ -60,6 +60,8 @@ from typing import Iterable
 from job_validation import validate_manifest, bound_resource_flags
 from public_results import PUBLIC_NAMES, PUBLIC_ERROR, sanitize_file, public_data
 
+from mab_usage import UsageJob
+
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -427,110 +429,112 @@ def process_job(args, s3, slug: str) -> None:
         logging.info("Skipping %s; no form-data.txt yet.", slug)
         return
 
-    job_root = Path(args.work_root) / slug
-    if job_root.exists():
-        shutil.rmtree(job_root)
-    job_dir = job_root / "input"
-    out_dir = job_root / "GToTree_output"
-    final_dir = job_root / "frontend_results" / "output"
-    log_path = job_root / "run.log"
-    job_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-
-    put_json(s3, args.results_bucket, status_key,
-             {"slug": slug, "state": "running", "started_at": utc_now()})
-
-    success = False
-    manifest = JobManifest(slug=slug)
-    try:
-        download_prefix(s3, args.input_bucket, input_prefix, job_dir, args.max_upload_bytes)
-        manifest = parse_manifest(job_dir / "form-data.txt", fallback_slug=slug)
-        if not manifest.gene_set:
-            raise RuntimeError("No 'SCG set' in form-data.txt (required for -H).")
-        if not (manifest.accessions or manifest.proteins or manifest.genbanks or manifest.genomes):
-            raise RuntimeError("No genome inputs (accessions / protein / GenBank / genome).")
-
-        input_summary = validate_manifest(manifest, job_dir, args)
-        final_dir.mkdir(parents=True, exist_ok=True)
-        with log_path.open("w", encoding="utf-8") as log_handle:
-            log_handle.write(f"GToTree worker started {utc_now()}\nSlug: {slug}\n")
-            cmd = build_gtotree_command(args, manifest, job_dir, out_dir)
-            run_command(cmd, log_handle, args.job_timeout)
-
-            outputs = collect_outputs(out_dir)
-            if not (outputs["tree"] or outputs["alignment"]):
-                raise RuntimeError("GToTree produced neither a tree nor an alignment.")
-
-            if manifest.metadata_file:
-                shutil.copy2(job_dir / manifest.metadata_file, final_dir / "selected-genomes.json")
-            # normalize to stable, frontend-known names
-            stable = {}
-            if outputs["tree"]:
-                dest = final_dir / "GToTree_output.tre"
-                shutil.copy2(outputs["tree"], dest); stable["tree"] = dest
-            if outputs["alignment"]:
-                dest = final_dir / "Aligned_SCGs.faa"
-                shutil.copy2(outputs["alignment"], dest); stable["alignment"] = dest
-            if outputs["summary"]:
-                dest = final_dir / "Genomes_summary_info.tsv"
-                shutil.copy2(outputs["summary"], dest); stable["summary"] = dest
-            if outputs["hits"]:
-                dest = final_dir / "SCG_hit_counts.tsv"
-                shutil.copy2(outputs["hits"], dest); stable["hits"] = dest
-            if outputs["partitions"]:
-                shutil.copy2(outputs["partitions"], final_dir / "Partitions.txt")
-            if outputs["citations"]:
-                shutil.copy2(outputs["citations"], final_dir / "citations.txt")
-            if outputs["itol_colors"]:
-                shutil.copy2(outputs["itol_colors"], final_dir / "iToL-colors.txt")
-
-            # Keep original outputs/logs local; publish a sanitized scientific copy.
-            for path in final_dir.iterdir():
-                if path.is_file() and path.name in PUBLIC_NAMES:
-                    sanitize_file(path)
-
-            report_dest = job_root / "frontend_results" / "gtotree-report.html"
-            report_ok = generate_report(args, report_dest, stable, manifest, log_handle)
-            if not report_ok:
-                raise RuntimeError("Tree analysis finished, but the interactive report could not be generated. See run.log.")
-
-        # ---- upload only approved scientific outputs ----
-        content_types = {
-            ".tre": "text/plain", ".faa": "text/plain", ".tsv": "text/tab-separated-values",
-            ".txt": "text/plain", ".html": "text/html", ".json": "application/json",
-        }
-        uploaded_files = []
-        for f in sorted(final_dir.iterdir()):
-            if f.is_file() and f.name in PUBLIC_NAMES:
-                key = f"{result_prefix}output/{f.relative_to(final_dir)}"
-                upload_file(s3, args.results_bucket, key, f, content_types.get(f.suffix, "text/plain"))
-                uploaded_files.append(f"output/{f.relative_to(final_dir)}")
-        if report_ok and report_dest.exists():
-            upload_file(s3, args.results_bucket, f"{result_prefix}gtotree-report.html", report_dest, "text/html")
-            uploaded_files.append("gtotree-report.html")
-
-        # viewer manifest (what the React ResultsView reads)
-        put_json(s3, args.results_bucket, f"{result_prefix}result.json", {
-            "slug": slug, "run_name": public_data(manifest.job_name), "gene_set": manifest.gene_set,
-            "has_tree": bool(stable.get("tree")), "has_alignment": bool(stable.get("alignment")),
-            "has_report": report_ok, "files": uploaded_files, "input_summary": input_summary,
-        })
-        # completion status
-        put_json(s3, args.results_bucket, status_key, {
-            "slug": slug, "state": "complete", "completed_at": utc_now(),
-            "has_report": report_ok, "files": uploaded_files,
-        })
-        success = True
-        logging.info("Completed job %s -> s3://%s/%s", slug, args.results_bucket, result_prefix)
-
-    except Exception as e:
-        logging.exception("Job %s failed", slug)
-        put_json(s3, args.results_bucket, status_key,
-                 {"slug": slug, "state": "failed", "failed_at": utc_now(), "error": PUBLIC_ERROR})
-        if not args.continue_on_error:
-            raise
-    finally:
-        if args.clean and success and job_root.exists():
+    with UsageJob('GToTree', slug, f"s3://{args.input_bucket}", log_path=str(Path(args.work_root) / slug / "run.log")) as usage:
+        job_root = Path(args.work_root) / slug
+        if job_root.exists():
             shutil.rmtree(job_root)
+        job_dir = job_root / "input"
+        out_dir = job_root / "GToTree_output"
+        final_dir = job_root / "frontend_results" / "output"
+        log_path = job_root / "run.log"
+        job_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        put_json(s3, args.results_bucket, status_key,
+                 {"slug": slug, "state": "running", "started_at": utc_now()})
+
+        success = False
+        manifest = JobManifest(slug=slug)
+        try:
+            download_prefix(s3, args.input_bucket, input_prefix, job_dir, args.max_upload_bytes)
+            manifest = parse_manifest(job_dir / "form-data.txt", fallback_slug=slug)
+            if not manifest.gene_set:
+                raise RuntimeError("No 'SCG set' in form-data.txt (required for -H).")
+            if not (manifest.accessions or manifest.proteins or manifest.genbanks or manifest.genomes):
+                raise RuntimeError("No genome inputs (accessions / protein / GenBank / genome).")
+
+            input_summary = validate_manifest(manifest, job_dir, args)
+            final_dir.mkdir(parents=True, exist_ok=True)
+            with log_path.open("w", encoding="utf-8") as log_handle:
+                log_handle.write(f"GToTree worker started {utc_now()}\nSlug: {slug}\n")
+                cmd = build_gtotree_command(args, manifest, job_dir, out_dir)
+                run_command(cmd, log_handle, args.job_timeout)
+
+                outputs = collect_outputs(out_dir)
+                if not (outputs["tree"] or outputs["alignment"]):
+                    raise RuntimeError("GToTree produced neither a tree nor an alignment.")
+
+                if manifest.metadata_file:
+                    shutil.copy2(job_dir / manifest.metadata_file, final_dir / "selected-genomes.json")
+                # normalize to stable, frontend-known names
+                stable = {}
+                if outputs["tree"]:
+                    dest = final_dir / "GToTree_output.tre"
+                    shutil.copy2(outputs["tree"], dest); stable["tree"] = dest
+                if outputs["alignment"]:
+                    dest = final_dir / "Aligned_SCGs.faa"
+                    shutil.copy2(outputs["alignment"], dest); stable["alignment"] = dest
+                if outputs["summary"]:
+                    dest = final_dir / "Genomes_summary_info.tsv"
+                    shutil.copy2(outputs["summary"], dest); stable["summary"] = dest
+                if outputs["hits"]:
+                    dest = final_dir / "SCG_hit_counts.tsv"
+                    shutil.copy2(outputs["hits"], dest); stable["hits"] = dest
+                if outputs["partitions"]:
+                    shutil.copy2(outputs["partitions"], final_dir / "Partitions.txt")
+                if outputs["citations"]:
+                    shutil.copy2(outputs["citations"], final_dir / "citations.txt")
+                if outputs["itol_colors"]:
+                    shutil.copy2(outputs["itol_colors"], final_dir / "iToL-colors.txt")
+
+                # Keep original outputs/logs local; publish a sanitized scientific copy.
+                for path in final_dir.iterdir():
+                    if path.is_file() and path.name in PUBLIC_NAMES:
+                        sanitize_file(path)
+
+                report_dest = job_root / "frontend_results" / "gtotree-report.html"
+                report_ok = generate_report(args, report_dest, stable, manifest, log_handle)
+                if not report_ok:
+                    raise RuntimeError("Tree analysis finished, but the interactive report could not be generated. See run.log.")
+
+            # ---- upload only approved scientific outputs ----
+            content_types = {
+                ".tre": "text/plain", ".faa": "text/plain", ".tsv": "text/tab-separated-values",
+                ".txt": "text/plain", ".html": "text/html", ".json": "application/json",
+            }
+            uploaded_files = []
+            for f in sorted(final_dir.iterdir()):
+                if f.is_file() and f.name in PUBLIC_NAMES:
+                    key = f"{result_prefix}output/{f.relative_to(final_dir)}"
+                    upload_file(s3, args.results_bucket, key, f, content_types.get(f.suffix, "text/plain"))
+                    uploaded_files.append(f"output/{f.relative_to(final_dir)}")
+            if report_ok and report_dest.exists():
+                upload_file(s3, args.results_bucket, f"{result_prefix}gtotree-report.html", report_dest, "text/html")
+                uploaded_files.append("gtotree-report.html")
+
+            # viewer manifest (what the React ResultsView reads)
+            put_json(s3, args.results_bucket, f"{result_prefix}result.json", {
+                "slug": slug, "run_name": public_data(manifest.job_name), "gene_set": manifest.gene_set,
+                "has_tree": bool(stable.get("tree")), "has_alignment": bool(stable.get("alignment")),
+                "has_report": report_ok, "files": uploaded_files, "input_summary": input_summary,
+            })
+            # completion status
+            put_json(s3, args.results_bucket, status_key, {
+                "slug": slug, "state": "complete", "completed_at": utc_now(),
+                "has_report": report_ok, "files": uploaded_files,
+            })
+            success = True
+            logging.info("Completed job %s -> s3://%s/%s", slug, args.results_bucket, result_prefix)
+
+        except Exception as e:
+            usage.fail(str(e))
+            logging.exception("Job %s failed", slug)
+            put_json(s3, args.results_bucket, status_key,
+                     {"slug": slug, "state": "failed", "failed_at": utc_now(), "error": PUBLIC_ERROR})
+            if not args.continue_on_error:
+                raise
+        finally:
+            if args.clean and success and job_root.exists():
+                shutil.rmtree(job_root)
 
 
 # ---------------------------------------------------------------------------
